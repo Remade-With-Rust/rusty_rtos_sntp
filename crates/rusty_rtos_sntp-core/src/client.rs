@@ -29,7 +29,7 @@ use crate::types::{LeapSecond, Timestamp, Verdict};
 
 /// `SNTP_FRACTION_VALUE_PER_MICROSECOND * 1000`: the divisor that turns the
 /// fractions field into whole milliseconds.
-const FRACTIONS_PER_MS: u64 = 4_295_000;
+const FRACTIONS_PER_MS: u32 = 4_295_000;
 
 /// A time server: a name to resolve, and a port to reach it on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,13 +268,41 @@ const fn calculate_elapsed_ms(current: &Timestamp, older: &Timestamp) -> u64 {
 
     if current.fractions > older.fractions {
         millis.wrapping_add(
-            (current.fractions as u64).wrapping_sub(older.fractions as u64) / FRACTIONS_PER_MS,
+            (current.fractions.wrapping_sub(older.fractions) / FRACTIONS_PER_MS) as u64,
         )
     } else {
         // The C's `-=`, wrap and all. See the note above.
         millis.wrapping_sub(
-            (older.fractions as u64).wrapping_sub(current.fractions as u64) / FRACTIONS_PER_MS,
+            (older.fractions.wrapping_sub(current.fractions) / FRACTIONS_PER_MS) as u64,
         )
+    }
+}
+
+/// `calculateElapsedTimeMs( current, older ) >= limit_ms`, which is the only
+/// thing either retry loop wants to know.
+///
+/// Up to 49 days apart the milliseconds fit in 32 bits and the whole test is
+/// done there, which matters because it runs once or twice for every empty
+/// read. Anything further apart asks the 64-bit calculation. The answers are
+/// the same, the C's underflow included: a clock that went back by less than a
+/// second is "past" every limit.
+const fn has_elapsed(current: &Timestamp, older: &Timestamp, limit_ms: u32) -> bool {
+    /// Below this many seconds, the seconds and any fraction fit together.
+    const FITS_IN_32_BITS: u32 = u32::MAX / 1000;
+
+    let seconds = current.seconds.wrapping_sub(older.seconds);
+    if seconds >= FITS_IN_32_BITS {
+        return calculate_elapsed_ms(current, older) >= limit_ms as u64;
+    }
+
+    let millis = seconds.wrapping_mul(1000);
+    if current.fractions > older.fractions {
+        let ahead = current.fractions.wrapping_sub(older.fractions) / FRACTIONS_PER_MS;
+        millis.wrapping_add(ahead) >= limit_ms
+    } else {
+        let behind = older.fractions.wrapping_sub(current.fractions) / FRACTIONS_PER_MS;
+        // The first half is the C's underflow, which makes a huge number.
+        millis < behind || millis.wrapping_sub(behind) >= limit_ms
     }
 }
 
@@ -484,7 +512,7 @@ impl<'a, A: Authenticator> Client<'a, A> {
                 Err(NetworkError) => return Err(SendError::Network),
                 Ok(0) => {
                     let now = host.now();
-                    if calculate_elapsed_ms(&now, &started) >= u64::from(block_time_ms) {
+                    if has_elapsed(&now, &started, block_time_ms) {
                         return Err(SendError::SendTimeout);
                     }
                     // Otherwise go round again.
@@ -560,15 +588,12 @@ impl<'a, A: Authenticator> Client<'a, A> {
                 }
                 Ok(0) => {
                     let now = host.now();
-                    let since_request = calculate_elapsed_ms(&now, &self.last_request_time);
-                    let in_this_call = calculate_elapsed_ms(&now, &started);
-
-                    if since_request >= u64::from(self.response_timeout_ms) {
+                    if has_elapsed(&now, &self.last_request_time, self.response_timeout_ms) {
                         self.rotate_server();
                         return Ok(Reception::TimedOut);
                     }
 
-                    if in_this_call >= u64::from(block_time_ms) {
+                    if has_elapsed(&now, &started, block_time_ms) {
                         return Ok(Reception::NothingYet);
                     }
                     // Otherwise read again.
@@ -665,9 +690,12 @@ mod tests {
 
     #[test]
     fn elapsed_time_is_the_c_calculation() {
-        const EDGES: [u32; 12] = [
+        const EDGES: [u32; 15] = [
             0,
             1,
+            4_294_966,
+            4_294_967,
+            4_294_968,
             4_294_999,
             4_295_000,
             4_295_001,
@@ -684,11 +712,31 @@ mod tests {
                 for os in EDGES {
                     for of in EDGES {
                         let (now, then) = (Timestamp::new(cs, cf), Timestamp::new(os, of));
+                        let elapsed = elapsed_as_the_c_does_it(&now, &then);
                         assert_eq!(
                             calculate_elapsed_ms(&now, &then),
-                            elapsed_as_the_c_does_it(&now, &then),
+                            elapsed,
                             "{now:?} since {then:?}"
                         );
+
+                        // The limits that could tell the two apart: the exact
+                        // answer, its neighbours, and the ends of the range.
+                        let near = u32::try_from(elapsed).unwrap_or(u32::MAX);
+                        for limit in [
+                            0,
+                            1,
+                            near.saturating_sub(1),
+                            near,
+                            near.saturating_add(1),
+                            u32::MAX - 1,
+                            u32::MAX,
+                        ] {
+                            assert_eq!(
+                                has_elapsed(&now, &then, limit),
+                                elapsed >= u64::from(limit),
+                                "{now:?} since {then:?}, limit {limit}"
+                            );
+                        }
                     }
                 }
             }
