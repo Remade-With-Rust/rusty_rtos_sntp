@@ -366,6 +366,37 @@ pub fn deserialize_response(
     }))
 }
 
+/// The highest power of two that is not above `value`, which is not zero.
+///
+/// The C finds the exponent by dividing until the value is zero and stepping
+/// back one, then shifts one up by it. With an instruction that counts leading
+/// zeros, the top bit shifted down by that count is the same power.
+///
+/// A RISC-V core without `Zbb` has no such instruction. There the count is
+/// itself made by copying the top bit into every bit below it and counting
+/// what is left, and the copying alone already gives the answer.
+const fn highest_power_of_two(value: u32) -> u32 {
+    if cfg!(all(
+        any(target_arch = "riscv32", target_arch = "riscv64"),
+        not(target_feature = "zbb")
+    )) {
+        highest_power_by_smearing(value)
+    } else {
+        // Not zero, so the count is at most 31 and nothing is masked off.
+        (1u32 << 31).wrapping_shr(value.leading_zeros())
+    }
+}
+
+/// [`highest_power_of_two`] in shifts and ORs alone.
+const fn highest_power_by_smearing(value: u32) -> u32 {
+    let ones = value | (value >> 1);
+    let ones = ones | (ones >> 2);
+    let ones = ones | (ones >> 4);
+    let ones = ones | (ones >> 8);
+    let ones = ones | (ones >> 16);
+    ones ^ (ones >> 1)
+}
+
 /// `Sntp_CalculatePollInterval`: how often to ask, for a wanted accuracy.
 ///
 /// A clock drifting at `clock_freq_tolerance` parts per million loses
@@ -395,11 +426,7 @@ pub fn calculate_poll_interval(
         return Err(PollIntervalError::ZeroPollInterval);
     }
 
-    // The C finds the highest set bit by dividing until the value is zero and
-    // then stepping back one, which is floor(log2(exact)), and shifts one up by
-    // it. The top bit shifted down by the leading zeros is the same power, and
-    // it is in range for any `exact`, zero included.
-    Ok((1u32 << 31) >> exact.leading_zeros())
+    Ok(highest_power_of_two(exact))
 }
 
 /// `Sntp_ConvertToUnixTime`: an SNTP timestamp as UNIX seconds and microseconds.
@@ -442,6 +469,20 @@ pub const fn convert_to_unix_time(sntp_time: &Timestamp) -> (u32, u32) {
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    /// The two ways to the highest power agree, on every bit pattern shape.
+    /// Only one of them is compiled into any one target.
+    #[test]
+    fn both_ways_to_the_highest_power_agree() {
+        for bit in 0..u32::BITS {
+            let power = 1u32 << bit;
+            for below in [0, 1, power / 3, power / 2, power - 1] {
+                let value = power | (below & (power - 1));
+                assert_eq!(highest_power_of_two(value), power, "{value:#x}");
+                assert_eq!(highest_power_by_smearing(value), power, "{value:#x}");
+            }
+        }
+    }
 
     /// The C's own search for the exponent, over the edges of every power.
     #[test]
