@@ -417,13 +417,13 @@ impl<'a, A: Authenticator> Client<'a, A> {
         random_number: u32,
         block_time_ms: u32,
     ) -> Result<(), SendError> {
-        let Some(server) = self.servers.get(self.current_server).copied() else {
+        let Some(server) = self.servers.get(self.current_server) else {
             return Err(SendError::Dns);
         };
 
         // Resolved on every request, not cached: a pool's DNS rotation is how
         // load is spread, and a client that pins one address defeats it.
-        let Some(address) = host.resolve_dns(&server) else {
+        let Some(address) = host.resolve_dns(server) else {
             return Err(SendError::Dns);
         };
         self.current_server_addr = address;
@@ -447,7 +447,7 @@ impl<'a, A: Authenticator> Client<'a, A> {
         if A::CONFIGURED {
             let auth_size = self
                 .auth
-                .generate_client_auth(&server, self.buffer)
+                .generate_client_auth(server, self.buffer)
                 .map_err(|_| SendError::Auth)?;
 
             // The code must fit in what is left after the 48-byte packet.
@@ -534,7 +534,7 @@ impl<'a, A: Authenticator> Client<'a, A> {
         host: &mut H,
         block_time_ms: u32,
     ) -> Result<Reception, ReceiveError> {
-        let Some(server) = self.servers.get(self.current_server).copied() else {
+        let Some(server) = self.servers.get(self.current_server) else {
             return Err(ReceiveError::Network);
         };
 
@@ -556,7 +556,7 @@ impl<'a, A: Authenticator> Client<'a, A> {
                 Err(NetworkError) => return Err(ReceiveError::Network),
                 Ok(n) if n == size => {
                     let received_at = host.now();
-                    return self.process_response(host, &server, received_at);
+                    return self.process_response(host, server, received_at);
                 }
                 Ok(0) => {
                     let now = host.now();
