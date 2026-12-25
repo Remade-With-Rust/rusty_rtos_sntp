@@ -171,6 +171,10 @@ const fn safe_time_difference(server: &Timestamp, client: &Timestamp) -> i64 {
 /// T1 is when the client sent, T2 when the server received, T3 when the server
 /// replied and T4 when the client received. Averaging the two legs cancels a
 /// symmetric network delay, which is the whole idea.
+///
+/// Inlined into its one caller: out of line, the timestamps go through the
+/// stack and [`deserialize_response`] saves ten registers for the call.
+#[inline(always)]
 fn calculate_clock_offset(
     client_tx: &Timestamp,
     server_rx: &Timestamp,
