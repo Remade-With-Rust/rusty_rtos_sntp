@@ -20,12 +20,13 @@
 //! after is "era 1". A client and a server can therefore sit either side of the
 //! wrap and disagree by ~136 years on a naive subtraction.
 //!
-//! [`safe_time_difference`] handles it the way the C does: compute the
-//! difference three ways — same era, server an era ahead, client an era ahead —
-//! and take whichever has the **smallest absolute value**, on the assumption
-//! that the two clocks are within 68 years of each other. A transcription that
-//! gets the packet layout perfect and this comparison wrong is correct until
-//! 2036 and then silently wrong forever.
+//! The C computes the difference three ways — same era, server an era ahead,
+//! client an era ahead — and takes whichever has the **smallest absolute
+//! value**, on the assumption that the two clocks are within 68 years of each
+//! other. [`safe_time_difference`] gives the same answer from one wrapping
+//! subtraction, and the unit tests hold it to the three-way form. A
+//! transcription that gets the packet layout perfect and this comparison wrong
+//! is correct until 2036 and then silently wrong forever.
 
 use crate::{
     DeserializeError, LeapSecond, PollIntervalError, Rejected, Rejection, SerializeError,
@@ -210,7 +211,6 @@ fn calculate_clock_offset(
 ///
 /// **The size is checked first**, so a call that is both too small and zero
 /// gets `BufferTooSmall`. That order is the C's.
-///
 // `#[inline]` so that it can join its caller across the crate boundary. The
 // client is the only caller in this crate and has one call.
 #[inline]

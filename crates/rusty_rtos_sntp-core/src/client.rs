@@ -258,7 +258,8 @@ pub enum ReceiveError {
 /// [`SntpHost::adjust_clock`].
 ///
 /// It is transcribed exactly, because a differential that "fixes" the oracle is
-/// measuring two different libraries. `docs/upstream/` carries the issue draft.
+/// measuring two different libraries. The issue draft is
+/// `kairos-upstream/drafts/coresntp-elapsed-time-underflow.md`.
 const fn calculate_elapsed_ms(current: &Timestamp, older: &Timestamp) -> u64 {
     // The C branches on the wrap and adds the two sides of it up. That sum is
     // `2^32 - older + current`, which IS the 32-bit wrapping difference.
