@@ -292,24 +292,35 @@ pub fn deserialize_response(
         return Err(DeserializeError::InvalidResponse);
     }
 
-    let (Some(origin), Some(receive), Some(transmit)) = (
-        timestamp_at(buffer, field::ORIGIN_SECONDS, field::ORIGIN_FRACTIONS),
-        timestamp_at(buffer, field::RECEIVE_SECONDS, field::RECEIVE_FRACTIONS),
-        timestamp_at(buffer, field::TRANSMIT_SECONDS, field::TRANSMIT_FRACTIONS),
-    ) else {
+    // The server must echo the exact timestamp we sent, fractions and all --
+    // including the random bits `serialize_request` OR-ed in.
+    //
+    // This also refuses a ZERO originate field, which the C asks about first:
+    // the request timestamp is known not to be zero by now, so nothing zero
+    // can equal it. That refusal is the one that matters most, because a
+    // client that clears its stored request time after a reply would otherwise
+    // accept a forged response carrying zero there.
+    let Some(origin) = timestamp_at(buffer, field::ORIGIN_SECONDS, field::ORIGIN_FRACTIONS) else {
         return Err(DeserializeError::BufferTooSmall);
     };
-
-    // A zero timestamp anywhere is refused. The subtle one is the ORIGINATE
-    // field: a client that clears its stored request time after a reply would
-    // otherwise accept a forged response carrying zero there.
-    if origin.is_zero() || receive.is_zero() || transmit.is_zero() {
+    if origin != *request_time {
         return Err(DeserializeError::InvalidResponse);
     }
 
-    // The server must echo the exact timestamp we sent, fractions and all --
-    // including the random bits `serialize_request` OR-ed in.
-    if origin != *request_time {
+    // The server's own two timestamps may not be zero either. Each is read
+    // when it is asked about, so a refused packet needs no stack frame.
+    let Some(receive) = timestamp_at(buffer, field::RECEIVE_SECONDS, field::RECEIVE_FRACTIONS)
+    else {
+        return Err(DeserializeError::BufferTooSmall);
+    };
+    if receive.is_zero() {
+        return Err(DeserializeError::InvalidResponse);
+    }
+    let Some(transmit) = timestamp_at(buffer, field::TRANSMIT_SECONDS, field::TRANSMIT_FRACTIONS)
+    else {
+        return Err(DeserializeError::BufferTooSmall);
+    };
+    if transmit.is_zero() {
         return Err(DeserializeError::InvalidResponse);
     }
 
@@ -427,9 +438,41 @@ pub const fn convert_to_unix_time(sntp_time: &Timestamp) -> (u32, u32) {
 #[cfg(test)]
 // A test builds its own probe values; the workspace's arithmetic policy is
 // written for library code, where an unchecked operation is a defect.
-#[allow(clippy::arithmetic_side_effects)]
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    /// A zero timestamp is refused in every field, the originate one included,
+    /// although nothing compares that one with zero any more.
+    #[test]
+    fn a_zero_timestamp_is_refused_wherever_it_is() {
+        let request = Timestamp::new(3_913_056_000, 7);
+        let answer = |zeroed: Option<usize>, asked: &Timestamp| {
+            let mut packet = [0u8; PACKET_BASE_SIZE];
+            packet[0] = 0x24;
+            packet[1] = 2;
+            for at in [24, 32, 40] {
+                if zeroed != Some(at) {
+                    put_word(&mut packet, at, request.seconds);
+                    put_word(&mut packet, at + 4, request.fractions);
+                }
+            }
+            deserialize_response(asked, &request, &packet)
+        };
+
+        assert!(matches!(answer(None, &request), Ok(Verdict::Accepted(_))));
+        for at in [24, 32, 40] {
+            assert_eq!(
+                answer(Some(at), &request),
+                Err(DeserializeError::InvalidResponse)
+            );
+        }
+        // Nothing outstanding: a forged zero echo must not match the zero.
+        assert_eq!(
+            answer(Some(24), &Timestamp::new(0, 0)),
+            Err(DeserializeError::BadParameter)
+        );
+    }
 
     /// `CLOCK_OFFSET_MAX_TIME_DIFFERENCE`: half an NTP era, in milliseconds.
     ///
