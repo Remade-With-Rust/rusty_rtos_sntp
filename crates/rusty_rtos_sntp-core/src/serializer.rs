@@ -210,6 +210,10 @@ fn calculate_clock_offset(
 ///
 /// **The size is checked first**, so a call that is both too small and zero
 /// gets `BufferTooSmall`. That order is the C's.
+///
+// `#[inline]` so that it can join its caller across the crate boundary. The
+// client is the only caller in this crate and has one call.
+#[inline]
 pub fn serialize_request(
     request_time: &mut Timestamp,
     random_number: u32,
