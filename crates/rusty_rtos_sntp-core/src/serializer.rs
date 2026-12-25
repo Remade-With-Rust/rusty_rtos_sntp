@@ -86,14 +86,6 @@ fn word_at(buf: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes(bytes))
 }
 
-/// `fillWordMemoryInNetworkOrder`.
-fn put_word(buf: &mut [u8], offset: usize, value: u32) {
-    let end = offset.saturating_add(4);
-    if let Some(slice) = buf.get_mut(offset..end) {
-        slice.copy_from_slice(&value.to_be_bytes());
-    }
-}
-
 /// The offsets of the fields this codec reads. The header is fixed-layout, so
 /// these are the specification's own numbers rather than a struct's padding.
 mod field {
@@ -231,7 +223,7 @@ pub fn serialize_request(
         return Err(SerializeError::BadParameter);
     }
 
-    let Some(packet) = buffer.get_mut(..PACKET_BASE_SIZE) else {
+    let Some(packet) = buffer.first_chunk_mut::<PACKET_BASE_SIZE>() else {
         return Err(SerializeError::BufferTooSmall);
     };
 
@@ -240,19 +232,27 @@ pub fn serialize_request(
     // seconds.
     request_time.fractions |= random_number >> 16;
 
-    put_word(packet, field::TRANSMIT_SECONDS, request_time.seconds);
-    put_word(packet, field::TRANSMIT_FRACTIONS, request_time.fractions);
+    let seconds = request_time.seconds.to_be_bytes();
+    let fractions = request_time.fractions.to_be_bytes();
 
-    if let Some(first) = packet.get_mut(field::LEAP_VERSION_MODE) {
-        // Leap indicator 0, version 4, mode 3 (client).
-        *first = (VERSION << VERSION_LSB_POSITION) | MODE_CLIENT;
-    }
-
-    // The rest of a request is zero. It goes last, because nothing has to be
-    // kept for after the library call it becomes.
-    if let Some(rest) = packet.get_mut(field::STRATUM..field::TRANSMIT_SECONDS) {
-        rest.fill(0);
-    }
+    // Leap indicator 0, version 4, mode 3 (client). Everything between this
+    // byte and the transmit timestamp at 40 is zero.
+    //
+    // THE ORDER IS DELIBERATE. Written as one fill, the zeros become a call to
+    // `memset`, which costs more than the 39 bytes do. Neighbouring fills are
+    // joined back into that call, so each is kept apart from the next by a
+    // byte of the timestamp.
+    packet[0] = (VERSION << VERSION_LSB_POSITION) | MODE_CLIENT;
+    packet[1..8].fill(0);
+    packet[40] = seconds[0];
+    packet[8..16].fill(0);
+    packet[41] = seconds[1];
+    packet[16..24].fill(0);
+    packet[42] = seconds[2];
+    packet[24..32].fill(0);
+    packet[43] = seconds[3];
+    packet[32..40].fill(0);
+    packet[44..48].copy_from_slice(&fractions);
 
     Ok(())
 }
@@ -444,6 +444,33 @@ pub const fn convert_to_unix_time(sntp_time: &Timestamp) -> (u32, u32) {
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    /// `fillWordMemoryInNetworkOrder`.
+    fn put_word(buf: &mut [u8], offset: usize, value: u32) {
+        let end = offset.saturating_add(4);
+        if let Some(slice) = buf.get_mut(offset..end) {
+            slice.copy_from_slice(&value.to_be_bytes());
+        }
+    }
+
+    /// Every byte of the packet is written, whatever the buffer held, and
+    /// nothing past it is.
+    #[test]
+    fn a_request_overwrites_a_dirty_buffer() {
+        let mut expected = [0xA5u8; 64];
+        expected[..PACKET_BASE_SIZE].fill(0);
+        expected[0] = 0x23;
+        put_word(&mut expected, field::TRANSMIT_SECONDS, 0x0102_0304);
+        put_word(&mut expected, field::TRANSMIT_FRACTIONS, 0x0506_BEEF);
+
+        let mut buffer = [0xA5u8; 64];
+        let mut time = Timestamp::new(0x0102_0304, 0x0506_0000);
+        assert_eq!(
+            serialize_request(&mut time, 0xBEEF_FFFF, &mut buffer),
+            Ok(())
+        );
+        assert_eq!(buffer, expected);
+    }
 
     /// A zero timestamp is refused in every field, the originate one included,
     /// although nothing compares that one with zero any more.
