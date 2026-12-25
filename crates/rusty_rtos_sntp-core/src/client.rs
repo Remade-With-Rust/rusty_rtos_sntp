@@ -260,15 +260,9 @@ pub enum ReceiveError {
 /// It is transcribed exactly, because a differential that "fixes" the oracle is
 /// measuring two different libraries. `docs/upstream/` carries the issue draft.
 const fn calculate_elapsed_ms(current: &Timestamp, older: &Timestamp) -> u64 {
-    let seconds = if current.seconds < older.seconds {
-        // The wrap: time left in era 0, plus the era-1 epoch itself, plus the
-        // time already spent in era 1. The branch guarantees no borrow.
-        (u32::MAX.wrapping_sub(older.seconds) as u64)
-            .wrapping_add(1)
-            .wrapping_add(current.seconds as u64)
-    } else {
-        current.seconds.wrapping_sub(older.seconds) as u64
-    };
+    // The C branches on the wrap and adds the two sides of it up. That sum is
+    // `2^32 - older + current`, which IS the 32-bit wrapping difference.
+    let seconds = current.seconds.wrapping_sub(older.seconds) as u64;
 
     let millis = seconds.wrapping_mul(1000);
 
@@ -642,6 +636,61 @@ impl<'a, A: Authenticator> Client<'a, A> {
                 self.last_request_time = Timestamp::new(0, 0);
 
                 Ok(Reception::Synchronised)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+// A test builds its own probe values; see the note in `serializer`.
+#[allow(clippy::arithmetic_side_effects)]
+mod tests {
+    use super::*;
+
+    /// `calculateElapsedTimeMs` as the C writes it, branch for branch, in
+    /// 64-bit arithmetic: the oracle for the shorter form above.
+    fn elapsed_as_the_c_does_it(current: &Timestamp, older: &Timestamp) -> u64 {
+        let seconds = if current.seconds < older.seconds {
+            u64::from(u32::MAX - older.seconds) + 1 + u64::from(current.seconds)
+        } else {
+            u64::from(current.seconds - older.seconds)
+        };
+        let millis = seconds * 1000;
+        if current.fractions > older.fractions {
+            millis + u64::from(current.fractions - older.fractions) / 4_295_000
+        } else {
+            millis.wrapping_sub(u64::from(older.fractions - current.fractions) / 4_295_000)
+        }
+    }
+
+    #[test]
+    fn elapsed_time_is_the_c_calculation() {
+        const EDGES: [u32; 12] = [
+            0,
+            1,
+            4_294_999,
+            4_295_000,
+            4_295_001,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            0x8000_0001,
+            3_913_056_000,
+            u32::MAX - 4_295_000,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        for cs in EDGES {
+            for cf in EDGES {
+                for os in EDGES {
+                    for of in EDGES {
+                        let (now, then) = (Timestamp::new(cs, cf), Timestamp::new(os, of));
+                        assert_eq!(
+                            calculate_elapsed_ms(&now, &then),
+                            elapsed_as_the_c_does_it(&now, &then),
+                            "{now:?} since {then:?}"
+                        );
+                    }
+                }
             }
         }
     }
