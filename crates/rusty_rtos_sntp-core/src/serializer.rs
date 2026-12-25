@@ -71,9 +71,6 @@ const KOD_DENY: u32 = 0x4445_4E59;
 const KOD_RSTR: u32 = 0x5253_5452;
 const KOD_RATE: u32 = 0x5241_5445;
 
-/// `TOTAL_MILLISECONDS_IN_NTP_ERA`: one whole era, about 136 years.
-const TOTAL_MILLISECONDS_IN_NTP_ERA: i64 = (u32::MAX as i64 + 1) * 1000;
-
 // ---- byte-order helpers --------------------------------------------------
 
 /// `readWordFromNetworkByteOrderMemory`, for a field at a known offset.
@@ -130,7 +127,8 @@ const fn fractions_to_ms(fractions: u32) -> u32 {
     fractions / (1000 * FRACTION_VALUE_PER_MICROSECOND)
 }
 
-/// `safeTimeDifference`: `server - client`, in milliseconds, across NTP eras.
+/// `safeTimeDifference`: `server - client` across NTP eras, as whole seconds
+/// and 1 to 1000 milliseconds on top of them.
 ///
 /// See the module documentation for why this exists. The C computes three
 /// candidates (same era, server an era ahead, client an era ahead) in 64 bits
@@ -139,24 +137,26 @@ const fn fractions_to_ms(fractions: u32) -> u32 {
 /// and 32-bit wrapping subtraction of the seconds already does it. The tests
 /// keep the three-way form as the oracle.
 ///
-/// The one case left over is the seconds sitting exactly half an era apart,
-/// where wrapping always answers "the server is behind". The fractions say
-/// which side of the tie the answer falls, and a dead tie goes to the server
-/// being ahead, as in the C.
-const fn safe_time_difference(server: &Timestamp, client: &Timestamp) -> i64 {
-    // Each is 0..=999, so the difference fits with room to spare.
+/// # Why 1 to 1000 and not 0 to 999
+///
+/// Exactly half an era apart is a tie, and the C gives it to the server being
+/// ahead: the answer lies in `(-half, half]`, open at the bottom. Borrowing a
+/// second whenever the milliseconds are not already positive puts the wrap in
+/// the same place, so the tie needs no case of its own. It also leaves
+/// milliseconds that never need a sign.
+const fn safe_time_difference(server: &Timestamp, client: &Timestamp) -> (i32, u32) {
+    let seconds = server.seconds.wrapping_sub(client.seconds);
+    // Each side is 0..=999, so this is well inside 32 bits.
     let millis = (fractions_to_ms(server.fractions) as i32)
         .wrapping_sub(fractions_to_ms(client.fractions) as i32);
-    let seconds = server.seconds.wrapping_sub(client.seconds) as i32;
 
-    let near = (seconds as i64)
-        .wrapping_mul(1000)
-        .wrapping_add(millis as i64);
-
-    if seconds == i32::MIN && millis <= 0 {
-        near.wrapping_add(TOTAL_MILLISECONDS_IN_NTP_ERA)
+    if millis <= 0 {
+        (
+            seconds.wrapping_sub(1) as i32,
+            millis.wrapping_add(1000) as u32,
+        )
     } else {
-        near
+        (seconds as i32, millis as u32)
     }
 }
 
@@ -181,12 +181,19 @@ fn calculate_clock_offset(
     server_tx: &Timestamp,
     client_rx: &Timestamp,
 ) -> i64 {
-    let send = safe_time_difference(server_rx, client_tx);
-    let recv = safe_time_difference(server_tx, client_rx);
+    let (send_seconds, send_millis) = safe_time_difference(server_rx, client_tx);
+    let (recv_seconds, recv_millis) = safe_time_difference(server_tx, client_rx);
+
+    // Added up before they are widened to milliseconds, so the 64-bit
+    // multiply happens once. Nothing here can wrap: the seconds are 33 bits.
+    let millis = (send_seconds as i64)
+        .wrapping_add(recv_seconds as i64)
+        .wrapping_mul(1000)
+        .wrapping_add(send_millis.wrapping_add(recv_millis) as i64);
 
     // C's integer division truncates toward zero, and so does Rust's, so a
     // negative offset rounds the same way in both arms.
-    send.saturating_add(recv) / 2
+    millis / 2
 }
 
 // ---- the public surface --------------------------------------------------
@@ -437,6 +444,9 @@ mod tests {
     /// differential carries a case for each side.
     const CLOCK_OFFSET_MAX_TIME_DIFFERENCE: i64 = (i32::MAX as i64 + 1) * 1000;
 
+    /// `TOTAL_MILLISECONDS_IN_NTP_ERA`: one whole era, about 136 years.
+    const TOTAL_MILLISECONDS_IN_NTP_ERA: i64 = (u32::MAX as i64 + 1) * 1000;
+
     // ---- `safeTimeDifference` as the C writes it: the oracle -------------
 
     /// `absoluteOf`.
@@ -527,10 +537,47 @@ mod tests {
                 for cs in SECONDS {
                     for cf in FRACTIONS {
                         let (server, client) = (Timestamp::new(ss, sf), Timestamp::new(cs, cf));
+                        let (seconds, millis) = safe_time_difference(&server, &client);
                         assert_eq!(
-                            safe_time_difference(&server, &client),
+                            i64::from(seconds) * 1000 + i64::from(millis),
                             difference_as_the_c_does_it(&server, &client),
                             "{server:?} - {client:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The halving, over pairs of legs: odd and even sums, both signs, and
+    /// legs that straddle an era in opposite directions.
+    #[test]
+    fn the_clock_offset_is_the_c_calculation() {
+        const TIMES: [Timestamp; 13] = [
+            Timestamp::new(0, 0),
+            Timestamp::new(0, 1),
+            Timestamp::new(0, 4_295_000),
+            Timestamp::new(1, 0),
+            Timestamp::new(1, 8_590_000),
+            Timestamp::new(0x7FFF_FFFF, u32::MAX),
+            Timestamp::new(0x8000_0000, 0),
+            Timestamp::new(0x8000_0000, 4_295_000),
+            Timestamp::new(0x8000_0001, 0),
+            Timestamp::new(3_913_056_000, 0x8000_0000),
+            Timestamp::new(3_913_056_001, 12_885_000),
+            Timestamp::new(u32::MAX, 0),
+            Timestamp::new(u32::MAX, u32::MAX),
+        ];
+        for t1 in &TIMES {
+            for t2 in &TIMES {
+                for t3 in &TIMES {
+                    for t4 in &TIMES {
+                        let send = difference_as_the_c_does_it(t2, t1);
+                        let recv = difference_as_the_c_does_it(t3, t4);
+                        assert_eq!(
+                            calculate_clock_offset(t1, t2, t3, t4),
+                            (send + recv) / 2,
+                            "{t1:?} {t2:?} {t3:?} {t4:?}"
                         );
                     }
                 }
