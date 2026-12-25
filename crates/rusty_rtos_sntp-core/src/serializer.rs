@@ -235,14 +235,6 @@ pub fn serialize_request(
         return Err(SerializeError::BufferTooSmall);
     };
 
-    // Most of a request is zero.
-    packet.fill(0);
-
-    if let Some(first) = packet.get_mut(field::LEAP_VERSION_MODE) {
-        // Leap indicator 0, version 4, mode 3 (client).
-        *first = (VERSION << VERSION_LSB_POSITION) | MODE_CLIENT;
-    }
-
     // ~15 microseconds of the timestamp is given up to make the request hard
     // to predict. It is an OR and not an add, so it can never carry into the
     // seconds.
@@ -250,6 +242,17 @@ pub fn serialize_request(
 
     put_word(packet, field::TRANSMIT_SECONDS, request_time.seconds);
     put_word(packet, field::TRANSMIT_FRACTIONS, request_time.fractions);
+
+    if let Some(first) = packet.get_mut(field::LEAP_VERSION_MODE) {
+        // Leap indicator 0, version 4, mode 3 (client).
+        *first = (VERSION << VERSION_LSB_POSITION) | MODE_CLIENT;
+    }
+
+    // The rest of a request is zero. It goes last, because nothing has to be
+    // kept for after the library call it becomes.
+    if let Some(rest) = packet.get_mut(field::STRATUM..field::TRANSMIT_SECONDS) {
+        rest.fill(0);
+    }
 
     Ok(())
 }
