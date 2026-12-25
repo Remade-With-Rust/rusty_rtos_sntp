@@ -396,12 +396,10 @@ pub fn calculate_poll_interval(
     }
 
     // The C finds the highest set bit by dividing until the value is zero and
-    // then stepping back one, which is floor(log2(exact)).
-    let log2_poll_interval = u32::BITS
-        .saturating_sub(exact.leading_zeros())
-        .saturating_sub(1);
-
-    Ok(1u32 << log2_poll_interval)
+    // then stepping back one, which is floor(log2(exact)), and shifts one up by
+    // it. The top bit shifted down by the leading zeros is the same power, and
+    // it is in range for any `exact`, zero included.
+    Ok((1u32 << 31) >> exact.leading_zeros())
 }
 
 /// `Sntp_ConvertToUnixTime`: an SNTP timestamp as UNIX seconds and microseconds.
@@ -444,6 +442,31 @@ pub const fn convert_to_unix_time(sntp_time: &Timestamp) -> (u32, u32) {
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    /// The C's own search for the exponent, over the edges of every power.
+    #[test]
+    fn the_poll_interval_is_the_c_calculation() {
+        fn as_the_c_does_it(tolerance: u16, accuracy: u16) -> u32 {
+            let mut exact = u32::from(accuracy) * 1000 / u32::from(tolerance);
+            let mut log2 = 0u32;
+            while exact != 0 {
+                log2 += 1;
+                exact /= 2;
+            }
+            1 << (log2 - 1)
+        }
+
+        for tolerance in [1, 2, 3, 7, 32, 100, 500, 999, 1000, 1001, u16::MAX] {
+            for accuracy in 1..=u16::MAX {
+                let ours = calculate_poll_interval(tolerance, accuracy);
+                if u32::from(accuracy) * 1000 < u32::from(tolerance) {
+                    assert_eq!(ours, Err(PollIntervalError::ZeroPollInterval));
+                } else {
+                    assert_eq!(ours, Ok(as_the_c_does_it(tolerance, accuracy)));
+                }
+            }
+        }
+    }
 
     /// `fillWordMemoryInNetworkOrder`.
     fn put_word(buf: &mut [u8], offset: usize, value: u32) {
