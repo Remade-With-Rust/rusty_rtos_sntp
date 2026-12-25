@@ -71,19 +71,6 @@ const KOD_DENY: u32 = 0x4445_4E59;
 const KOD_RSTR: u32 = 0x5253_5452;
 const KOD_RATE: u32 = 0x5241_5445;
 
-/// `CLOCK_OFFSET_MAX_TIME_DIFFERENCE`: half an NTP era, in milliseconds.
-///
-/// At exactly this difference every era configuration yields the same absolute
-/// value, so no comparison can tell them apart. The C resolves the tie by
-/// ASSUMING the server is ahead, and so does this.
-///
-/// **Only observable from one side**, which a poison found: for a POSITIVE tie
-/// the general three-way comparison happens to produce the same answer, so the
-/// special case earns its keep only when the client is half an era ahead —
-/// there it turns a -2^31 second answer into a +2^31 second one. The
-/// differential carries a case for each side.
-const CLOCK_OFFSET_MAX_TIME_DIFFERENCE: i64 = (i32::MAX as i64 + 1) * 1000;
-
 /// `TOTAL_MILLISECONDS_IN_NTP_ERA`: one whole era, about 136 years.
 const TOTAL_MILLISECONDS_IN_NTP_ERA: i64 = (u32::MAX as i64 + 1) * 1000;
 
@@ -143,57 +130,33 @@ const fn fractions_to_ms(fractions: u32) -> u32 {
     fractions / (1000 * FRACTION_VALUE_PER_MICROSECOND)
 }
 
-/// `absoluteOf`.
-///
-/// Saturating rather than wrapping: the C's `0 - value` is undefined at
-/// `INT64_MIN`, and the values here are bounded far below it, so the two agree
-/// everywhere they are defined and this one has no undefined case at all.
-const fn absolute_of(value: i64) -> i64 {
-    value.saturating_abs()
-}
-
-/// A timestamp as signed milliseconds since the SNTP epoch.
-const fn as_millis(t: &Timestamp) -> i64 {
-    (t.seconds as i64)
-        .saturating_mul(1000)
-        .saturating_add(fractions_to_ms(t.fractions) as i64)
-}
-
 /// `safeTimeDifference`: `server - client`, in milliseconds, across NTP eras.
 ///
-/// See the module documentation for why this exists. The three candidate
-/// differences are computed and the smallest in absolute value wins, because
-/// the two clocks are assumed to be within 68 years of each other — so only one
-/// era configuration can produce a plausibly small answer.
-fn safe_time_difference(server: &Timestamp, client: &Timestamp) -> i64 {
-    let server_ms = as_millis(server);
-    let client_ms = as_millis(client);
+/// See the module documentation for why this exists. The C computes three
+/// candidates (same era, server an era ahead, client an era ahead) in 64 bits
+/// and takes the smallest in absolute value. The candidates are one whole era
+/// apart, so that choice is "the difference, brought to within half an era",
+/// and 32-bit wrapping subtraction of the seconds already does it. The tests
+/// keep the three-way form as the oracle.
+///
+/// The one case left over is the seconds sitting exactly half an era apart,
+/// where wrapping always answers "the server is behind". The fractions say
+/// which side of the tie the answer falls, and a dead tie goes to the server
+/// being ahead, as in the C.
+const fn safe_time_difference(server: &Timestamp, client: &Timestamp) -> i64 {
+    // Each is 0..=999, so the difference fits with room to spare.
+    let millis = (fractions_to_ms(server.fractions) as i32)
+        .wrapping_sub(fractions_to_ms(client.fractions) as i32);
+    let seconds = server.seconds.wrapping_sub(client.seconds) as i32;
 
-    let same_era = server_ms.saturating_sub(client_ms);
-    let abs_same_era = absolute_of(same_era);
+    let near = (seconds as i64)
+        .wrapping_mul(1000)
+        .wrapping_add(millis as i64);
 
-    // Exactly half an era apart: every configuration gives the same absolute
-    // value, so nothing can distinguish them. The C assumes the server is
-    // ahead, which makes the offset positive.
-    if abs_same_era == CLOCK_OFFSET_MAX_TIME_DIFFERENCE {
-        return CLOCK_OFFSET_MAX_TIME_DIFFERENCE;
-    }
-
-    let server_era_ahead = server_ms
-        .saturating_add(TOTAL_MILLISECONDS_IN_NTP_ERA)
-        .saturating_sub(client_ms);
-    let client_era_ahead =
-        server_ms.saturating_sub(TOTAL_MILLISECONDS_IN_NTP_ERA.saturating_add(client_ms));
-
-    let abs_server_ahead = absolute_of(server_era_ahead);
-    let abs_client_ahead = absolute_of(client_era_ahead);
-
-    if abs_same_era <= abs_server_ahead && abs_same_era <= abs_client_ahead {
-        same_era
-    } else if abs_server_ahead < abs_same_era {
-        server_era_ahead
+    if seconds == i32::MIN && millis <= 0 {
+        near.wrapping_add(TOTAL_MILLISECONDS_IN_NTP_ERA)
     } else {
-        client_era_ahead
+        near
     }
 }
 
@@ -457,6 +420,120 @@ pub const fn convert_to_unix_time(sntp_time: &Timestamp) -> (u32, u32) {
 mod tests {
     use super::*;
 
+    /// `CLOCK_OFFSET_MAX_TIME_DIFFERENCE`: half an NTP era, in milliseconds.
+    ///
+    /// At exactly this difference every era configuration yields the same absolute
+    /// value, so no comparison can tell them apart. The C resolves the tie by
+    /// ASSUMING the server is ahead, and so does this.
+    ///
+    /// **Only observable from one side**, which a poison found: for a POSITIVE tie
+    /// the general three-way comparison happens to produce the same answer, so the
+    /// special case earns its keep only when the client is half an era ahead —
+    /// there it turns a -2^31 second answer into a +2^31 second one. The
+    /// differential carries a case for each side.
+    const CLOCK_OFFSET_MAX_TIME_DIFFERENCE: i64 = (i32::MAX as i64 + 1) * 1000;
+
+    // ---- `safeTimeDifference` as the C writes it: the oracle -------------
+
+    /// `absoluteOf`.
+    ///
+    /// Saturating rather than wrapping: the C's `0 - value` is undefined at
+    /// `INT64_MIN`, and the values here are bounded far below it, so the two agree
+    /// everywhere they are defined and this one has no undefined case at all.
+    const fn absolute_of(value: i64) -> i64 {
+        value.saturating_abs()
+    }
+
+    /// A timestamp as signed milliseconds since the SNTP epoch.
+    const fn as_millis(t: &Timestamp) -> i64 {
+        (t.seconds as i64)
+            .saturating_mul(1000)
+            .saturating_add(fractions_to_ms(t.fractions) as i64)
+    }
+
+    /// `safeTimeDifference`: `server - client`, in milliseconds, across NTP eras.
+    ///
+    /// See the module documentation for why this exists. The three candidate
+    /// differences are computed and the smallest in absolute value wins, because
+    /// the two clocks are assumed to be within 68 years of each other — so only one
+    /// era configuration can produce a plausibly small answer.
+    fn difference_as_the_c_does_it(server: &Timestamp, client: &Timestamp) -> i64 {
+        let server_ms = as_millis(server);
+        let client_ms = as_millis(client);
+
+        let same_era = server_ms.saturating_sub(client_ms);
+        let abs_same_era = absolute_of(same_era);
+
+        // Exactly half an era apart: every configuration gives the same absolute
+        // value, so nothing can distinguish them. The C assumes the server is
+        // ahead, which makes the offset positive.
+        if abs_same_era == CLOCK_OFFSET_MAX_TIME_DIFFERENCE {
+            return CLOCK_OFFSET_MAX_TIME_DIFFERENCE;
+        }
+
+        let server_era_ahead = server_ms
+            .saturating_add(TOTAL_MILLISECONDS_IN_NTP_ERA)
+            .saturating_sub(client_ms);
+        let client_era_ahead =
+            server_ms.saturating_sub(TOTAL_MILLISECONDS_IN_NTP_ERA.saturating_add(client_ms));
+
+        let abs_server_ahead = absolute_of(server_era_ahead);
+        let abs_client_ahead = absolute_of(client_era_ahead);
+
+        if abs_same_era <= abs_server_ahead && abs_same_era <= abs_client_ahead {
+            same_era
+        } else if abs_server_ahead < abs_same_era {
+            server_era_ahead
+        } else {
+            client_era_ahead
+        }
+    }
+
+    #[test]
+    fn the_time_difference_is_the_c_calculation() {
+        const SECONDS: [u32; 14] = [
+            0,
+            1,
+            2,
+            1000,
+            0x7FFF_FFFE,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            0x8000_0001,
+            0x8000_03E8,
+            3_913_056_000,
+            3_913_056_001,
+            u32::MAX - 1000,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        const FRACTIONS: [u32; 9] = [
+            0,
+            1,
+            4_294_999,
+            4_295_000,
+            8_590_000,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            u32::MAX - 4_295_000,
+            u32::MAX,
+        ];
+        for ss in SECONDS {
+            for sf in FRACTIONS {
+                for cs in SECONDS {
+                    for cf in FRACTIONS {
+                        let (server, client) = (Timestamp::new(ss, sf), Timestamp::new(cs, cf));
+                        assert_eq!(
+                            safe_time_difference(&server, &client),
+                            difference_as_the_c_does_it(&server, &client),
+                            "{server:?} - {client:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Why `>=` and `>` are the same thing in [`convert_to_unix_time`].
     ///
     /// This started as a poison that did not fire. The two era constants sum
@@ -483,7 +560,7 @@ mod tests {
         assert_eq!(era_zero_answer, 0);
     }
 
-    /// Why the `<=` in [`safe_time_difference`] can never be a `<`.
+    /// Why the `<=` in the C's comparison can never be a `<`.
     ///
     /// Also a poison that did not fire. The equality cases of that comparison
     /// are EXACTLY the half-an-era tie, which the special case above has
