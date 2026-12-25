@@ -423,7 +423,8 @@ impl<'a, A: Authenticator> Client<'a, A> {
     fn rotate_server(&mut self) {
         let next = self
             .current_server
-            .saturating_add(1)
+            // An index into the list, so one more cannot wrap.
+            .wrapping_add(1)
             .checked_rem(self.servers.len())
             .unwrap_or(0);
         self.current_server = next;
