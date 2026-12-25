@@ -5,6 +5,74 @@ without a method is not a number. Counters before clocks; an external oracle
 before a self-metric; the method line names the machine, the pinning, the arm
 order and the null-arm floor for anything timed.
 
+## Instruction count on rv32 (2026-12-25)
+
+Method: `bench/rv32-ir/run.sh`. rv32imac, -O2, no LTO, one codegen unit, QEMU
+`-icount shift=0`, `minstret` read either side of the work. It is a count and
+not a time, and it is exact: the same source gives the same number. Every row
+is 500 rounds of eight inputs. The anchors hash every output byte after the
+bracket closes, and all 18 are the same at both ends of the table.
+
+| row | what it is | before `55e8bd9` | after `8d68790` | change |
+|---|---|---:|---:|---:|
+| ser_aligned | requests, 48-byte buffer | 566,018 | 339,021 | -40.1% |
+| ser_unaligned | the same, one byte off alignment | 562,018 | 339,021 | -39.7% |
+| ser_room_for_auth | the same, 96-byte buffer | 562,018 | 335,021 | -40.4% |
+| ser_refused | too small, or a zero time | 170,518 | 99,521 | -41.6% |
+| de_near | accepted, clocks close together | 1,046,021 | 639,021 | -38.9% |
+| de_era | accepted, across 2036 and at the half-era tie | 1,003,021 | 639,021 | -36.3% |
+| de_kiss | Kiss-o'-Death | 604,521 | 504,521 | -16.5% |
+| de_invalid | eight ways to be refused | 388,021 | 217,021 | -44.1% |
+| poll_usual | poll intervals | 177,511 | 105,510 | -40.6% |
+| poll_edges | the same, at the edges and refused | 130,511 | 85,510 | -34.5% |
+| unix_era0, unix_era1 | UNIX time, each era | 30,019 | 30,019 | 0 |
+| cl_sync | a poll answered at once | 2,959,519 | 2,268,030 | -23.4% |
+| cl_auth | the same, authenticated | 3,151,520 | 2,452,030 | -22.2% |
+| cl_wait | twenty empty sends and reads first | 15,557,522 | 11,583,938 | -25.5% |
+| cl_timeout | never answered | 2,907,969 | 2,109,030 | -27.5% |
+| cl_kiss | refused, rotating three servers | 2,439,530 | 2,044,030 | -16.2% |
+| cl_failures | DNS, network and partial failures | 1,807,466 | 1,399,744 | -22.6% |
+
+The client rows include the bench's own transport and clock, which are kept out
+of line and cost the same in both columns.
+
+Wins, one commit each, with the row it is named for:
+
+| vein | commit | what | row | before | after |
+|---|---|---|---|---:|---:|
+| deadline test | `560e549` | elapsed time is one wrapping subtraction | cl_wait | 15,557,522 | 13,525,497 |
+| deadline test | `03e7ef3` | the test fits in 32 bits up to 49 days | cl_wait | 12,627,191 | 11,635,438 |
+| clock offset | `662c80a` | the era choice is a wrapping subtraction | de_near | 1,046,021 | 855,021 |
+| clock offset | `34c0485` | the half-era tie falls out of a borrow | de_near | 691,021 | 655,021 |
+| response | `704dc85` | the offset arithmetic joins its one caller | de_near | 855,021 | 691,021 |
+| response | `b026bd0` | the echo check comes first and covers zero | de_invalid | 286,521 | 217,021 |
+| request | `0526fe4` | the fields go before the zero fill | ser_aligned | 566,018 | 510,018 |
+| request | `47fa4e0` | zero stores instead of a `memset` call | ser_aligned | 510,018 | 390,018 |
+| request | `8d68790` | `#[inline]`, so it may join its caller | ser_aligned | 390,018 | 339,021 |
+| poll interval | `4e02186` | the top bit shifted down is the interval | poll_usual | 177,511 | 153,511 |
+| poll interval | `56e80ed` | no population count where there is no `clz` | poll_usual | 153,511 | 105,510 |
+| client plumbing | `34bf887` | borrow the server entry, do not copy it | cl_wait | 12,961,315 | 12,627,191 |
+| client plumbing | `99dfdca` | rotation adds one without saturating | cl_timeout | 2,172,530 | 2,160,530 |
+
+No row went up by more than two instructions in any of them. Where a formula
+was replaced, the C's own form stayed in the unit tests as the oracle.
+
+Refuted, so that nobody tries them again without a reason:
+
+| idea | result |
+|---|---|
+| spell the elapsed-time fraction division in 32 bits | 0. LLVM had narrowed it |
+| UNIX time as one wrapping subtraction | 0. LLVM had joined the two eras; a conversion is an add, a multiply and a shift |
+| the half-era tie in a cold function | de_near -2.8% alone, but +18% once the offset is inlined (691,021 -> 815,021): the call brings the saved registers back |
+| add the two offset legs before widening, without the borrow | de_near +0.6% (691,021 -> 695,021) |
+| the over-49-days case in a cold function | cl_wait +24.1% |
+| the deadline test folded together but left in 64 bits | cl_wait -0.4%, against -7.9% for 32 bits |
+| rotate with a compare instead of a remainder | +8,000 on cl_timeout and cl_kiss. A remainder retires as ONE instruction here; a core with a slow divider may disagree |
+| a local copy of the request time in the wait loop | cl_wait +0.9%, cl_sync +1.0% |
+| `#[inline]` on `deserialize_response` | de_near +82%, cl_sync +23.8% |
+
+Not measured: time on a chip, code size, and Cortex-M counts.
+
 ## Conformance (2026-09-16) — the serializer
 
 A count is a number and belongs here with its method, exactly as a timing
@@ -73,7 +141,7 @@ Every validation the library performs runs on bytes an attacker picked.
 
 | gate | result |
 |---|---|
-| `cargo test -p rusty_rtos_sntp-core` | 22 passed, 0 failed (3 unit, 9 serializer no-panic, 2 serializer differential, 3 client differential, 5 client no-panic) |
+| `cargo test -p rusty_rtos_sntp-core` | 22 passed, 0 failed on that date (3 unit, 9 serializer no-panic, 2 serializer differential, 3 client differential, 5 client no-panic) |
 | `cargo clippy --all-targets --all-features` under the workspace lint policy | clean, 0 warnings |
 | `cargo build -p rusty_rtos_sntp --no-default-features --target thumbv7em-none-eabihf` | passes |
 | `cargo build -p rusty_rtos_sntp --no-default-features --target riscv32imac-unknown-none-elf` | passes |
@@ -86,5 +154,5 @@ Every validation the library performs runs on bytes an attacker picked.
 | Should this package then WRAP it? | Its time arithmetic is `f64` — `NtpTimestamp::seconds_since` and `NtpShort::to_seconds` both return one. coreSNTP's clock offset is integer milliseconds with specific truncation, on parts with no FPU. | No. Sharing the codec alone buys ~40 lines of byte shuffling and costs a dependency whose arithmetic this package cannot use. |
 | Do the two era constants really meet at the boundary? | `2_208_988_800 + 2_085_978_496 == 4_294_967_296 == 2^32`, and the boundary second gives 0 down either branch. | Why the era-1 formula is a plain wrapping add, and why a poison on `>=` vs `>` cannot fire. |
 
-No speed number and no size number: nothing here has been benchmarked, and
-nothing has run on a chip.
+No speed number and no size number: nothing here has been timed, and nothing
+has run on a chip. Instruction counts are in the entry at the top.
