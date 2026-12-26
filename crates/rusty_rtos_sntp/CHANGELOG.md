@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/Remade-With-Rust/rusty_rtos_sntp/compare/rusty_rtos_sntp-v0.2.1...rusty_rtos_sntp-v0.2.2) - 2026-12-26
+
+### Other
+
+- the SNTP codec and client in 16 to 44% fewer instructions ([#7](https://github.com/Remade-With-Rust/rusty_rtos_sntp/pull/7))
+- 124 active installs
+- 122 active installs
+
 ## [0.2.1](https://github.com/Remade-With-Rust/rusty_rtos_sntp/compare/rusty_rtos_sntp-v0.2.0...rusty_rtos_sntp-v0.2.1) - 2026-11-23
 
 ### Other
