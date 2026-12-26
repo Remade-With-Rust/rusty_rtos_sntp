@@ -2,14 +2,16 @@
 #![forbid(unsafe_code)]
 //! `rusty_rtos_sntp` — coreSNTP remade in Rust.
 //!
-//! **What is here:** `core_sntp_serializer.c` — the SNTPv4 packet codec, the
-//! response validation, the clock-offset arithmetic across the 2036 era wrap,
-//! the poll-interval calculation and the UNIX time conversion. Every one of
-//! them diffed against the C, call for call.
+//! **The codec**, `core_sntp_serializer.c`: the SNTPv4 packets, the response
+//! validation, the clock-offset arithmetic across the 2036 era wrap, the
+//! poll-interval calculation and the UNIX time conversion. Every one of them
+//! is diffed against the C, call for call.
 //!
-//! **What is not:** `core_sntp_client.c`, the state machine that drives a UDP
-//! transport and an authentication interface. It needs a seam this package does
-//! not have yet, and this crate does not pretend otherwise.
+//! **The client**, `core_sntp_client.c`: [`Client`], the state machine that
+//! resolves, sends, waits, checks and rotates servers. It reaches the network
+//! and the clock through one trait, [`SntpHost`], and authentication through
+//! another, [`Authenticator`]. It is diffed against the C callback for
+//! callback.
 //!
 //! Integer arithmetic throughout, because coreSNTP targets parts with no
 //! floating-point unit. Zero allocation, `no_std`, `forbid(unsafe)`.

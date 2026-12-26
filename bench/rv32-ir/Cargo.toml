@@ -1,0 +1,34 @@
+# rv32 instruction rows: exact retired-instruction counts under QEMU.
+# Its own workspace, like every bench here. Run it with ./run.sh, or
+# ./run.sh census [row] for self counts per function and per line.
+[package]
+name = "rv32-ir"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# The sibling comes from crates.io here, as it does for a fresh clone. Inside
+# the umbrella the repo's gitignored .cargo/config.toml patches it to the
+# checkout next door, which rewrites this lockfile: never commit that rewrite.
+rusty_rtos_sntp-core = { path = "../../crates/rusty_rtos_sntp-core", default-features = false }
+riscv-rt = "0.12"
+riscv = { version = "0.12", features = ["critical-section-single-hart"] }
+riscv-semihosting = "0.1"
+panic-halt = "1"
+
+[features]
+# A corpus small enough for the traced census (QEMU logs every block).
+tiny = []
+
+# -O2, one codegen unit, no LTO: the tick-work cell's profile, and the
+# boundary a downstream crate gets by default.
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 1
+panic = "abort"
+debug = "line-tables-only"
+
+[workspace]

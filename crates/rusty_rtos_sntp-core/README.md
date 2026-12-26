@@ -11,7 +11,8 @@ client, the Kairos remake of coreSNTP. No CPU, no allocator, no operating
 system. `#![forbid(unsafe_code)]`.
 
 - **Proven against the C**: **160 trace lines agree with `core_sntp_serializer.c`**
-  across 75 calls, both halves of the library.
+  across 75 calls, and **549 more with `core_sntp_client.c`** across 23
+  scenarios, callback for callback.
 - **The hardest defect here is dated.** SNTP's seconds field wraps on
   **7 February 2036**, and a client that gets that wrong does not fail on the
   day — it fails quietly, years later, on a device already in the field. Both

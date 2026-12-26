@@ -1,6 +1,6 @@
 [package]
 name = "rusty_rtos_sntp"
-description = "coreSNTP remade in Rust: the SNTPv4 packet codec and its clock arithmetic, diffed against the C over 160 trace lines including the 2036 era wrap. Integer-only, zero allocation, no_std, forbid(unsafe). The client state machine is not written yet."
+description = "coreSNTP remade in Rust: the SNTPv4 packet codec and its clock arithmetic, and the polling client, diffed against the C over 709 trace lines including the 2036 era wrap. Integer-only, zero allocation, no_std, forbid(unsafe)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
